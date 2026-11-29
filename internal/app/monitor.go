@@ -104,6 +104,7 @@ func (m *Monitor) scan(
 	sort.Slice(nodes, func(i, j int) bool {
 		return nodes[i].Name < nodes[j].Name
 	})
+	
 	sort.Slice(pods, func(i, j int) bool {
 		if pods[i].Namespace == pods[j].Namespace {
 			return pods[i].Name < pods[j].Name

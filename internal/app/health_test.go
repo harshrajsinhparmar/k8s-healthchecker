@@ -41,6 +41,7 @@ func TestCrashLoopCandidateWaitsForGracePeriod(t *testing.T) {
 		cfg:       Config{PodUnhealthyGrace: 5 * time.Minute},
 		podHealth: make(map[types.UID]podHealthState),
 	}
+
 	beforeGrace.updatePodHealthState(pod, now.Add(-2*time.Minute))
 	if _, candidate := beforeGrace.podActionCandidate(pod, now); candidate {
 		t.Fatal("pod should not be a candidate before the grace period")
@@ -50,6 +51,7 @@ func TestCrashLoopCandidateWaitsForGracePeriod(t *testing.T) {
 		cfg:       Config{PodUnhealthyGrace: 5 * time.Minute},
 		podHealth: make(map[types.UID]podHealthState),
 	}
+	
 	afterGrace.updatePodHealthState(pod, now.Add(-6*time.Minute))
 	reason, candidate := afterGrace.podActionCandidate(pod, now)
 	if !candidate {

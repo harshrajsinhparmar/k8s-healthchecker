@@ -97,7 +97,7 @@ func envString(name, fallback string) string {
 	}
 	return value
 }
-
+	
 func envDuration(name, fallback string) (time.Duration, error) {
 	value := envString(name, fallback)
 	duration, err := time.ParseDuration(value)
@@ -130,6 +130,7 @@ func envBool(name string, fallback bool) (bool, error) {
 	}
 	return result, nil
 }
+
 
 func parseSet(value string) map[string]struct{} {
 	result := make(map[string]struct{})

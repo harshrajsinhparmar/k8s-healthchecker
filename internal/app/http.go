@@ -12,9 +12,7 @@ var dashboardFiles embed.FS
 
 func NewHTTPHandler(monitor *Monitor, metricsHandler http.Handler) http.Handler {
 	mux := http.NewServeMux()
-
 	mux.Handle("/metrics", metricsHandler)
-
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -23,7 +21,6 @@ func NewHTTPHandler(monitor *Monitor, metricsHandler http.Handler) http.Handler 
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -36,7 +33,6 @@ func NewHTTPHandler(monitor *Monitor, metricsHandler http.Handler) http.Handler 
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ready\n"))
 	})
-
 	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -50,7 +46,6 @@ func NewHTTPHandler(monitor *Monitor, metricsHandler http.Handler) http.Handler 
 		}
 		writeJSON(w, snapshot)
 	})
-
 	mux.HandleFunc("/api/v1/actions", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -67,7 +62,6 @@ func NewHTTPHandler(monitor *Monitor, metricsHandler http.Handler) http.Handler 
 			"actions": monitor.RecentActions(limit),
 		})
 	})
-
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -84,7 +78,6 @@ func NewHTTPHandler(monitor *Monitor, metricsHandler http.Handler) http.Handler 
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write(content)
 	})
-
 	return mux
 }
 
