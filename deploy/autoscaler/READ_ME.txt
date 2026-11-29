@@ -1,0 +1,1 @@
+ode scaling is a cloud-provider concern. On a self-managed cluster, node capacity is fixed and is provisioned by the infrastructure team. This project delegates node scaling to Cluster Autoscaler / Karpenter / managed node pools, configured per provider. The health checker detects NotReady nodes, alerts, and optionally cordons them, but does not create cloud VMs."

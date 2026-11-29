@@ -1,0 +1,34 @@
+# Targets Descheduler v0.29+ profiles API.
+kind: CronJob
+schedule: "*/15 * * * *"
+
+deschedulerPolicy:
+  profiles:
+    - name: default
+      pluginConfig:
+        - name: DefaultEvictor
+          args:
+            evictSystemCriticalPods: false
+            evictFailedBarePods: false
+            evictLocalStoragePods: false
+            evictDaemonSetPods: false
+            ignorePvcPods: true
+            nodeFit: true
+            maxPodsToEvictPerNode: 5
+
+        - name: LowNodeUtilization
+          args:
+            thresholds:
+              cpu: 20
+              memory: 20
+              pods: 20
+            targetThresholds:
+              cpu: 50
+              memory: 50
+              pods: 50
+
+      plugins:
+        balance:
+          enabled:
+            - LowNodeUtilization
+            - RemoveDuplicates

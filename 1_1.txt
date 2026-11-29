@@ -1,0 +1,2964 @@
+# Kubernetes Cluster Health Checker and Auto-Healing
+
+Below is a complete, deployable reference implementation. It uses Go and Kubernetes informers to monitor pods and nodes, exposes Prometheus metrics, provides a small live dashboard, and can safely evict selected unhealthy pods.
+
+**Important design choices:**
+
+- Kubernetes does not provide a general-purpose “restart pod” API. The checker uses the Kubernetes **Eviction API** for eligible running pods. A Deployment, StatefulSet, or ReplicationController then creates a replacement. Evictions respect PodDisruptionBudgets.
+- Auto-healing is **opt-in per pod template**. The checker will not evict a pod unless it has the required annotation.
+- The checker can optionally cordon selected unhealthy nodes, but does not drain nodes or create cloud VMs. Node replacement and node-pool scaling are provider-specific, so use your cloud provider’s node auto-repair and Cluster Autoscaler/Karpenter.
+- HPA scaling is configured with a Kubernetes HPA. HPA requires the Kubernetes Metrics Server; Prometheus is used for monitoring, dashboards, and alerts.
+- The application uses a single replica. Do not scale it above one unless you add leader election.
+
+---
+
+## 1. Architecture
+
+```text
+Kubernetes API
+   ├── Informers ──> Go health checker
+   │                   ├── Pod eviction for opted-in unhealthy workloads
+   │                   ├── Optional node cordon for opted-in nodes
+   │                   ├── Kubernetes Events and structured logs
+   │                   ├── /api/v1/status and /api/v1/actions
+   │                   └── /metrics
+   │
+   ├── kube-state-metrics + node-exporter ──> Prometheus ──> Grafana
+   │                                                     └──> Alertmanager ──> Slack
+   │
+   └── Metrics Server ──> HPA ──> more/fewer workload pods
+                                  └──> Cluster Autoscaler/Karpenter may adjust nodes
+```
+
+The Go service monitors health and performs narrowly scoped recovery. Prometheus and the Kubernetes autoscalers provide historical monitoring and scaling.
+
+---
+
+## 2. Repository structure
+
+Create this structure:
+
+```text
+k8s-healthchecker/
+├── cmd/
+│   └── healthchecker/
+│       └── main.go
+├── internal/
+│   └── app/
+│       ├── config.go
+│       ├── http.go
+│       ├── metrics.go
+│       ├── monitor.go
+│       ├── types.go
+│       ├── health_test.go
+│       └── web/
+│           └── index.html
+├── deploy/
+│   └── healthchecker.yaml
+├── monitoring/
+│   ├── values.yaml
+│   ├── healthchecker-servicemonitor.yaml
+│   ├── alerts.yaml
+│   └── dashboard.json
+├── examples/
+│   ├── demo-web.yaml
+│   └── demo-crashloop.yaml
+├── Dockerfile
+└── go.mod
+```
+
+The module path in the examples is `github.com/example/k8s-healthchecker`. Keep that path or replace it consistently in `go.mod` and the Go imports.
+
+---
+
+# 3. Go application
+
+## `go.mod`
+
+```go
+module github.com/example/k8s-healthchecker
+
+go 1.22.0
+
+require (
+	github.com/prometheus/client_golang v1.19.1
+	k8s.io/api v0.30.3
+	k8s.io/apimachinery v0.30.3
+	k8s.io/client-go v0.30.3
+)
+```
+
+## `cmd/healthchecker/main.go`
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/example/k8s-healthchecker/internal/app"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/rest"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := app.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+
+	var restConfig *rest.Config
+	if kubeconfig := os.Getenv("KUBECONFIG"); kubeconfig != "" {
+		restConfig, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
+	} else {
+		restConfig, err = rest.InClusterConfig()
+	}
+	if err != nil {
+		return fmt.Errorf("load Kubernetes config: %w", err)
+	}
+
+	restConfig.UserAgent = "k8s-healthchecker/0.1.0"
+	restConfig.QPS = 20
+	restConfig.Burst = 40
+
+	client, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		return fmt.Errorf("create Kubernetes client: %w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Informers perform an initial list and then watch for changes. The checker
+	// reads their local caches instead of listing every pod on every poll.
+	factory := informers.NewSharedInformerFactory(client, 0)
+	podInformer := factory.Core().V1().Pods()
+	nodeInformer := factory.Core().V1().Nodes()
+
+	factory.Start(ctx.Done())
+	if !cache.WaitForCacheSync(
+		ctx.Done(),
+		podInformer.Informer().HasSynced,
+		nodeInformer.Informer().HasSynced,
+	) {
+		return errors.New("timed out waiting for Kubernetes informer caches to sync")
+	}
+
+	metrics, metricsHandler := app.NewMetrics()
+	monitor := app.NewMonitor(client, cfg, metrics, logger)
+
+	go monitor.Run(ctx, podInformer.Lister(), nodeInformer.Lister())
+
+	mux := app.NewHTTPHandler(monitor, metricsHandler)
+	server := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	serverErrors := make(chan error, 1)
+	go func() {
+		logger.Info("HTTP server starting", "address", cfg.HTTPAddr)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErrors <- err
+		}
+	}()
+
+	var serverErr error
+	select {
+	case <-ctx.Done():
+	case serverErr = <-serverErrors:
+		stop()
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil && serverErr == nil {
+		serverErr = err
+	}
+
+	return serverErr
+}
+```
+
+## `internal/app/config.go`
+
+```go
+package app
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	PodHealAnnotation       = "healthchecker.example.com/auto-heal"
+	NodeCordonAnnotation    = "healthchecker.example.com/auto-cordon"
+	NodeCordonOwnerAnnotation = "healthchecker.example.com/cordoned-by"
+)
+
+type Config struct {
+	HTTPAddr               string
+	PollInterval           time.Duration
+	PodUnhealthyGrace      time.Duration
+	NodeNotReadyGrace      time.Duration
+	ActionCooldown         time.Duration
+	AutoUncordonAfter      time.Duration
+	MaxActionsPerCycle     int
+	AutoHeal               bool
+	AutoCordonNodes        bool
+	AutoUncordonNodes      bool
+	ControllerNamespace    string
+	AllowedHealNamespaces  map[string]struct{}
+	ExcludedNamespaces     map[string]struct{}
+}
+
+func LoadConfig() (Config, error) {
+	cfg := Config{
+		HTTPAddr:            envString("HTTP_ADDR", ":8080"),
+		ControllerNamespace: envString("POD_NAMESPACE", "default"),
+	}
+
+	var err error
+
+	if cfg.PollInterval, err = envDuration("POLL_INTERVAL", "30s"); err != nil {
+		return Config{}, err
+	}
+	if cfg.PodUnhealthyGrace, err = envDuration("POD_UNHEALTHY_GRACE", "5m"); err != nil {
+		return Config{}, err
+	}
+	if cfg.NodeNotReadyGrace, err = envDuration("NODE_NOT_READY_GRACE", "5m"); err != nil {
+		return Config{}, err
+	}
+	if cfg.ActionCooldown, err = envDuration("ACTION_COOLDOWN", "10m"); err != nil {
+		return Config{}, err
+	}
+	if cfg.AutoUncordonAfter, err = envDuration("AUTO_UNCORDON_AFTER", "5m"); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxActionsPerCycle, err = envInt("MAX_ACTIONS_PER_CYCLE", 5); err != nil {
+		return Config{}, err
+	}
+	if cfg.AutoHeal, err = envBool("AUTO_HEAL", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.AutoCordonNodes, err = envBool("AUTO_CORDON_NODES", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.AutoUncordonNodes, err = envBool("AUTO_UNCORDON_NODES", false); err != nil {
+		return Config{}, err
+	}
+
+	if cfg.PollInterval <= 0 {
+		return Config{}, fmt.Errorf("POLL_INTERVAL must be greater than zero")
+	}
+	if cfg.PodUnhealthyGrace < 0 || cfg.NodeNotReadyGrace < 0 {
+		return Config{}, fmt.Errorf("grace periods must not be negative")
+	}
+	if cfg.ActionCooldown < 0 || cfg.AutoUncordonAfter < 0 {
+		return Config{}, fmt.Errorf("cooldown and uncordon periods must not be negative")
+	}
+	if cfg.MaxActionsPerCycle < 1 {
+		return Config{}, fmt.Errorf("MAX_ACTIONS_PER_CYCLE must be at least 1")
+	}
+
+	cfg.AllowedHealNamespaces = parseSet(os.Getenv("HEAL_NAMESPACES"))
+
+	if raw, exists := os.LookupEnv("EXCLUDED_NAMESPACES"); exists {
+		cfg.ExcludedNamespaces = parseSet(raw)
+	} else {
+		cfg.ExcludedNamespaces = parseSet("kube-system,kube-public,kube-node-lease")
+	}
+
+	return cfg, nil
+}
+
+func envString(name, fallback string) string {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+func envDuration(name, fallback string) (time.Duration, error) {
+	value := envString(name, fallback)
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s value %q: %w", name, value, err)
+	}
+	return duration, nil
+}
+
+func envInt(name string, fallback int) (int, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	result, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s value %q: %w", name, value, err)
+	}
+	return result, nil
+}
+
+func envBool(name string, fallback bool) (bool, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	result, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s value %q: %w", name, value, err)
+	}
+	return result, nil
+}
+
+func parseSet(value string) map[string]struct{} {
+	result := make(map[string]struct{})
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			result[item] = struct{}{}
+		}
+	}
+	return result
+}
+```
+
+## `internal/app/types.go`
+
+```go
+package app
+
+import "time"
+
+type ResourceSummary struct {
+	Total     int `json:"total"`
+	Ready     int `json:"ready"`
+	Unhealthy int `json:"unhealthy"`
+	Cordoned  int `json:"cordoned,omitempty"`
+}
+
+type NodeStatus struct {
+	Name               string `json:"name"`
+	Ready              bool   `json:"ready"`
+	Unhealthy          bool   `json:"unhealthy"`
+	Unschedulable      bool   `json:"unschedulable"`
+	AutoCordonEnabled  bool   `json:"autoCordonEnabled"`
+	Reason             string `json:"reason,omitempty"`
+}
+
+type PodStatus struct {
+	Namespace       string `json:"namespace"`
+	Name            string `json:"name"`
+	Phase           string `json:"phase"`
+	Ready           bool   `json:"ready"`
+	Unhealthy       bool   `json:"unhealthy"`
+	Node            string `json:"node,omitempty"`
+	Owner           string `json:"owner,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	AutoHealEnabled bool   `json:"autoHealEnabled"`
+}
+
+type Snapshot struct {
+	GeneratedAt time.Time        `json:"generatedAt"`
+	NodeSummary ResourceSummary  `json:"nodeSummary"`
+	PodSummary  ResourceSummary  `json:"podSummary"`
+	Nodes       []NodeStatus     `json:"nodes"`
+	Pods        []PodStatus      `json:"pods"`
+}
+
+type ActionRecord struct {
+	Timestamp time.Time `json:"timestamp"`
+	Action    string    `json:"action"`
+	Result    string    `json:"result"`
+	Reason    string    `json:"reason"`
+	Namespace string    `json:"namespace,omitempty"`
+	Target    string    `json:"target"`
+	Message   string    `json:"message"`
+}
+```
+
+## `internal/app/metrics.go`
+
+```go
+package app
+
+import (
+	"net/http"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+type Metrics struct {
+	registry *prometheus.Registry
+
+	nodeReady     *prometheus.GaugeVec
+	nodeUnhealthy *prometheus.GaugeVec
+	podReady      *prometheus.GaugeVec
+	podUnhealthy  *prometheus.GaugeVec
+	actionsTotal  *prometheus.CounterVec
+
+	scanErrors  prometheus.Counter
+	scanSuccess prometheus.Gauge
+	lastScan    prometheus.Gauge
+}
+
+func NewMetrics() (*Metrics, http.Handler) {
+	registry := prometheus.NewRegistry()
+
+	metrics := &Metrics{
+		registry: registry,
+
+		nodeReady: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "k8s_healthchecker_node_ready",
+			Help: "Whether a node is Ready (1) or not Ready (0).",
+		}, []string{"node"}),
+
+		nodeUnhealthy: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "k8s_healthchecker_node_unhealthy",
+			Help: "Whether a node is unhealthy (1) or healthy (0).",
+		}, []string{"node"}),
+
+		podReady: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "k8s_healthchecker_pod_ready",
+			Help: "Whether a pod is Ready (1) or not Ready (0).",
+		}, []string{"namespace", "pod"}),
+
+		podUnhealthy: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "k8s_healthchecker_pod_unhealthy",
+			Help: "Whether a pod is unhealthy after the configured grace period.",
+		}, []string{"namespace", "pod", "reason"}),
+
+		actionsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "k8s_healthchecker_actions_total",
+			Help: "Total number of self-healing actions attempted.",
+		}, []string{"action", "result", "reason"}),
+
+		scanErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "k8s_healthchecker_scan_errors_total",
+			Help: "Total number of health scans that failed.",
+		}),
+
+		scanSuccess: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_healthchecker_scan_success",
+			Help: "Whether the most recent scan succeeded (1) or failed (0).",
+		}),
+
+		lastScan: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_healthchecker_last_scan_timestamp_seconds",
+			Help: "Unix timestamp of the most recent successful scan.",
+		}),
+	}
+
+	registry.MustRegister(
+		metrics.nodeReady,
+		metrics.nodeUnhealthy,
+		metrics.podReady,
+		metrics.podUnhealthy,
+		metrics.actionsTotal,
+		metrics.scanErrors,
+		metrics.scanSuccess,
+		metrics.lastScan,
+		prometheus.NewGoCollector(),
+		prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}),
+	)
+
+	handler := promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
+	return metrics, handler
+}
+
+func (m *Metrics) RecordSnapshot(snapshot Snapshot) {
+	m.nodeReady.Reset()
+	m.nodeUnhealthy.Reset()
+	m.podReady.Reset()
+	m.podUnhealthy.Reset()
+
+	for _, node := range snapshot.Nodes {
+		ready := 0.0
+		unhealthy := 0.0
+		if node.Ready {
+			ready = 1
+		}
+		if node.Unhealthy {
+			unhealthy = 1
+		}
+		m.nodeReady.WithLabelValues(node.Name).Set(ready)
+		m.nodeUnhealthy.WithLabelValues(node.Name).Set(unhealthy)
+	}
+
+	for _, pod := range snapshot.Pods {
+		ready := 0.0
+		if pod.Ready {
+			ready = 1
+		}
+		m.podReady.WithLabelValues(pod.Namespace, pod.Name).Set(ready)
+
+		if pod.Unhealthy {
+			m.podUnhealthy.WithLabelValues(
+				pod.Namespace,
+				pod.Name,
+				pod.Reason,
+			).Set(1)
+		}
+	}
+
+	m.scanSuccess.Set(1)
+	m.lastScan.Set(float64(snapshot.GeneratedAt.Unix()))
+}
+
+func (m *Metrics) RecordScanFailure() {
+	m.scanErrors.Inc()
+	m.scanSuccess.Set(0)
+}
+
+func (m *Metrics) RecordAction(action, result, reason string) {
+	m.actionsTotal.WithLabelValues(action, result, reason).Inc()
+}
+```
+
+## `internal/app/monitor.go`
+
+```go
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
+)
+
+const actionHistoryLimit = 100
+
+type Monitor struct {
+	client  kubernetes.Interface
+	cfg     Config
+	metrics *Metrics
+	logger  *slog.Logger
+
+	stateMu      sync.RWMutex
+	snapshot     Snapshot
+	snapshotReady bool
+
+	actionsMu sync.RWMutex
+	actions   []ActionRecord
+
+	// Only the monitor loop accesses lastAction.
+	lastAction map[string]time.Time
+}
+
+func NewMonitor(
+	client kubernetes.Interface,
+	cfg Config,
+	metrics *Metrics,
+	logger *slog.Logger,
+) *Monitor {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	return &Monitor{
+		client:     client,
+		cfg:        cfg,
+		metrics:    metrics,
+		logger:     logger,
+		lastAction: make(map[string]time.Time),
+	}
+}
+
+func (m *Monitor) Run(
+	ctx context.Context,
+	podLister corelisters.PodLister,
+	nodeLister corelisters.NodeLister,
+) {
+	ticker := time.NewTicker(m.cfg.PollInterval)
+	defer ticker.Stop()
+
+	for {
+		if err := m.scan(ctx, podLister, nodeLister); err != nil {
+			m.metrics.RecordScanFailure()
+			m.logger.Error("health scan failed", "error", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (m *Monitor) scan(
+	ctx context.Context,
+	podLister corelisters.PodLister,
+	nodeLister corelisters.NodeLister,
+) error {
+	nodes, err := nodeLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("read nodes from informer cache: %w", err)
+	}
+
+	pods, err := podLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("read pods from informer cache: %w", err)
+	}
+
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i].Name < nodes[j].Name
+	})
+	sort.Slice(pods, func(i, j int) bool {
+		if pods[i].Namespace == pods[j].Namespace {
+			return pods[i].Name < pods[j].Name
+		}
+		return pods[i].Namespace < pods[j].Namespace
+	})
+
+	now := time.Now().UTC()
+	snapshot := Snapshot{
+		GeneratedAt: now,
+		Nodes:       make([]NodeStatus, 0, len(nodes)),
+		Pods:        make([]PodStatus, 0, len(pods)),
+	}
+
+	for _, node := range nodes {
+		status := m.buildNodeStatus(node)
+		snapshot.Nodes = append(snapshot.Nodes, status)
+		snapshot.NodeSummary.Total++
+		if status.Ready {
+			snapshot.NodeSummary.Ready++
+		}
+		if status.Unhealthy {
+			snapshot.NodeSummary.Unhealthy++
+		}
+		if status.Unschedulable {
+			snapshot.NodeSummary.Cordoned++
+		}
+	}
+
+	for _, pod := range pods {
+		status := m.buildPodStatus(pod, now)
+		snapshot.Pods = append(snapshot.Pods, status)
+		snapshot.PodSummary.Total++
+		if status.Ready {
+			snapshot.PodSummary.Ready++
+		}
+		if status.Unhealthy {
+			snapshot.PodSummary.Unhealthy++
+		}
+	}
+
+	m.metrics.RecordSnapshot(snapshot)
+
+	m.stateMu.Lock()
+	m.snapshot = snapshot
+	m.snapshotReady = true
+	m.stateMu.Unlock()
+
+	actions := 0
+
+	for _, node := range nodes {
+		if actions >= m.cfg.MaxActionsPerCycle {
+			break
+		}
+		if m.reconcileNode(ctx, node, now) {
+			actions++
+		}
+	}
+
+	for _, pod := range pods {
+		if actions >= m.cfg.MaxActionsPerCycle {
+			break
+		}
+		if m.reconcilePod(ctx, pod, now) {
+			actions++
+		}
+	}
+
+	m.pruneActionTimes(now)
+
+	m.logger.Debug(
+		"health scan complete",
+		"nodes", snapshot.NodeSummary.Total,
+		"pods", snapshot.PodSummary.Total,
+		"unhealthy_nodes", snapshot.NodeSummary.Unhealthy,
+		"unhealthy_pods", snapshot.PodSummary.Unhealthy,
+	)
+
+	return nil
+}
+
+func (m *Monitor) buildNodeStatus(node *corev1.Node) NodeStatus {
+	ready, _, conditionReason := nodeReadyInfo(node)
+
+	reason := "ready"
+	if !ready {
+		reason = "not_ready"
+		if conditionReason == string(corev1.ConditionUnknown) {
+			reason = "ready_unknown"
+		}
+	} else if node.Spec.Unschedulable {
+		reason = "cordoned"
+	}
+
+	return NodeStatus{
+		Name:              node.Name,
+		Ready:             ready,
+		Unhealthy:         !ready,
+		Unschedulable:     node.Spec.Unschedulable,
+		AutoCordonEnabled: m.cfg.AutoCordonNodes && node.Annotations[NodeCordonAnnotation] == "true",
+		Reason:            reason,
+	}
+}
+
+func (m *Monitor) buildPodStatus(pod *corev1.Pod, now time.Time) PodStatus {
+	ready := podIsReady(pod)
+	reason := podIssue(pod)
+	unhealthy := podIsUnhealthy(pod, now, m.cfg.PodUnhealthyGrace)
+
+	owner := ""
+	if ref, ok := supportedController(pod); ok {
+		owner = ref.Kind + "/" + ref.Name
+	}
+
+	return PodStatus{
+		Namespace:       pod.Namespace,
+		Name:            pod.Name,
+		Phase:           string(pod.Status.Phase),
+		Ready:           ready,
+		Unhealthy:       unhealthy,
+		Node:            pod.Spec.NodeName,
+		Owner:           owner,
+		Reason:          reason,
+		AutoHealEnabled: m.podEligible(pod),
+	}
+}
+
+func (m *Monitor) reconcilePod(
+	ctx context.Context,
+	pod *corev1.Pod,
+	now time.Time,
+) bool {
+	if !m.podEligible(pod) {
+		return false
+	}
+
+	reason, candidate := podActionCandidate(pod, now, m.cfg.PodUnhealthyGrace)
+	if !candidate {
+		return false
+	}
+
+	key := podCooldownKey(pod)
+	if !m.canAttempt(key, now) {
+		return false
+	}
+	m.lastAction[key] = now
+
+	var (
+		action string
+		err    error
+	)
+
+	if pod.Status.Phase == corev1.PodFailed {
+		action = "pod_delete"
+		grace := int64(0)
+		err = m.client.CoreV1().Pods(pod.Namespace).Delete(
+			ctx,
+			pod.Name,
+			metav1.DeleteOptions{GracePeriodSeconds: &grace},
+		)
+	} else {
+		action = "pod_eviction"
+		grace := int64(30)
+		eviction := &policyv1.Eviction{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      pod.Name,
+				Namespace: pod.Namespace,
+			},
+			DeleteOptions: &metav1.DeleteOptions{
+				GracePeriodSeconds: &grace,
+			},
+		}
+		err = m.client.CoreV1().Pods(pod.Namespace).EvictV1(ctx, eviction)
+	}
+
+	record := ActionRecord{
+		Timestamp: now,
+		Action:    action,
+		Reason:    reason,
+		Namespace: pod.Namespace,
+		Target:    pod.Name,
+	}
+
+	if err != nil {
+		record.Result = "error"
+		record.Message = fmt.Sprintf("Kubernetes API rejected the recovery request: %v", err)
+	} else {
+		record.Result = "success"
+		if action == "pod_delete" {
+			record.Message = "Failed pod deleted; its workload controller should replace it."
+		} else {
+			record.Message = "Eviction accepted; its workload controller should create a replacement."
+		}
+	}
+
+	object := corev1.ObjectReference{
+		APIVersion: "v1",
+		Kind:       "Pod",
+		Namespace:  pod.Namespace,
+		Name:       pod.Name,
+		UID:        pod.UID,
+	}
+	m.recordAction(ctx, record, object)
+	return true
+}
+
+func (m *Monitor) reconcileNode(
+	ctx context.Context,
+	node *corev1.Node,
+	now time.Time,
+) bool {
+	if !m.cfg.AutoCordonNodes || node.Annotations[NodeCordonAnnotation] != "true" {
+		return false
+	}
+
+	ready, since, _ := nodeReadyInfo(node)
+
+	if !ready &&
+		!node.Spec.Unschedulable &&
+		durationElapsed(now, since, m.cfg.NodeNotReadyGrace) {
+		key := "node/" + node.Name + "/cordon"
+		if !m.canAttempt(key, now) {
+			return false
+		}
+		m.lastAction[key] = now
+
+		patch, err := json.Marshal(map[string]any{
+			"metadata": map[string]any{
+				"annotations": map[string]any{
+					NodeCordonOwnerAnnotation: "healthchecker",
+				},
+			},
+			"spec": map[string]any{
+				"unschedulable": true,
+			},
+		})
+		if err == nil {
+			_, err = m.client.CoreV1().Nodes().Patch(
+				ctx,
+				node.Name,
+				types.MergePatchType,
+				patch,
+				metav1.PatchOptions{},
+			)
+		}
+
+		record := ActionRecord{
+			Timestamp: now,
+			Action:    "node_cordon",
+			Reason:    "node_not_ready",
+			Target:    node.Name,
+		}
+		if err != nil {
+			record.Result = "error"
+			record.Message = fmt.Sprintf("Failed to cordon node: %v", err)
+		} else {
+			record.Result = "success"
+			record.Message = "Node cordoned. Node replacement and workload migration remain the responsibility of Kubernetes and the cloud provider."
+		}
+
+		object := corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Node",
+			Name:       node.Name,
+			UID:        node.UID,
+		}
+		m.recordAction(ctx, record, object)
+		return true
+	}
+
+	if ready &&
+		m.cfg.AutoUncordonNodes &&
+		node.Spec.Unschedulable &&
+		node.Annotations[NodeCordonOwnerAnnotation] == "healthchecker" &&
+		durationElapsed(now, since, m.cfg.AutoUncordonAfter) {
+		key := "node/" + node.Name + "/uncordon"
+		if !m.canAttempt(key, now) {
+			return false
+		}
+		m.lastAction[key] = now
+
+		patch, err := json.Marshal(map[string]any{
+			"metadata": map[string]any{
+				"annotations": map[string]any{
+					NodeCordonOwnerAnnotation: nil,
+				},
+			},
+			"spec": map[string]any{
+				"unschedulable": false,
+			},
+		})
+		if err == nil {
+			_, err = m.client.CoreV1().Nodes().Patch(
+				ctx,
+				node.Name,
+				types.MergePatchType,
+				patch,
+				metav1.PatchOptions{},
+			)
+		}
+
+		record := ActionRecord{
+			Timestamp: now,
+			Action:    "node_uncordon",
+			Reason:    "node_recovered",
+			Target:    node.Name,
+		}
+		if err != nil {
+			record.Result = "error"
+			record.Message = fmt.Sprintf("Failed to uncordon node: %v", err)
+		} else {
+			record.Result = "success"
+			record.Message = "Node was Ready for the configured recovery interval and has been uncordoned."
+		}
+
+		object := corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Node",
+			Name:       node.Name,
+			UID:        node.UID,
+		}
+		m.recordAction(ctx, record, object)
+		return true
+	}
+
+	return false
+}
+
+func (m *Monitor) podEligible(pod *corev1.Pod) bool {
+	if !m.cfg.AutoHeal ||
+		pod.DeletionTimestamp != nil ||
+		pod.Annotations[PodHealAnnotation] != "true" {
+		return false
+	}
+
+	if _, excluded := m.cfg.ExcludedNamespaces[pod.Namespace]; excluded {
+		return false
+	}
+	if len(m.cfg.AllowedHealNamespaces) > 0 {
+		if _, allowed := m.cfg.AllowedHealNamespaces[pod.Namespace]; !allowed {
+			return false
+		}
+	}
+
+	// Static/mirror pods and standalone pods do not have a safe controller
+	// that can replace them.
+	if _, isMirrorPod := pod.Annotations["kubernetes.io/config.mirror"]; isMirrorPod {
+		return false
+	}
+
+	_, supported := supportedController(pod)
+	return supported
+}
+
+func supportedController(pod *corev1.Pod) (metav1.OwnerReference, bool) {
+	for _, owner := range pod.OwnerReferences {
+		if owner.Controller == nil || !*owner.Controller {
+			continue
+		}
+
+		switch owner.Kind {
+		case "ReplicaSet", "StatefulSet", "ReplicationController":
+			return owner, true
+		}
+	}
+	return metav1.OwnerReference{}, false
+}
+
+func podCooldownKey(pod *corev1.Pod) string {
+	if owner, ok := supportedController(pod); ok {
+		// Keying by workload controller prevents a replacement pod from
+		// triggering an endless sequence of evictions.
+		return "pod/" + pod.Namespace + "/" + owner.Kind + "/" + owner.Name
+	}
+	return "pod/" + pod.Namespace + "/" + pod.Name
+}
+
+func podActionCandidate(
+	pod *corev1.Pod,
+	now time.Time,
+	grace time.Duration,
+) (string, bool) {
+	if pod.DeletionTimestamp != nil ||
+		pod.Status.Phase == corev1.PodSucceeded ||
+		pod.Status.Phase == corev1.PodPending {
+		return "", false
+	}
+
+	reason := podIssue(pod)
+	switch reason {
+	case "failed", "evicted", "unknown", "not_ready", "crash_loop_backoff":
+	default:
+		return "", false
+	}
+
+	if !durationElapsed(now, podUnhealthySince(pod), grace) {
+		return reason, false
+	}
+	return reason, true
+}
+
+func podIsUnhealthy(pod *corev1.Pod, now time.Time, grace time.Duration) bool {
+	reason := podIssue(pod)
+
+	switch reason {
+	case "failed", "evicted", "unknown":
+		return true
+	case "not_ready", "crash_loop_backoff":
+		return durationElapsed(now, podUnhealthySince(pod), grace)
+	default:
+		return false
+	}
+}
+
+func podIssue(pod *corev1.Pod) string {
+	switch pod.Status.Phase {
+	case corev1.PodSucceeded:
+		return "completed"
+	case corev1.PodFailed:
+		if strings.EqualFold(pod.Status.Reason, "Evicted") {
+			return "evicted"
+		}
+		return "failed"
+	case corev1.PodUnknown:
+		return "unknown"
+	}
+
+	if podHasCrashLoop(pod) {
+		return "crash_loop_backoff"
+	}
+
+	if pod.Status.Phase == corev1.PodPending {
+		for _, condition := range pod.Status.Conditions {
+			if condition.Type == corev1.PodScheduled &&
+				condition.Status == corev1.ConditionFalse &&
+				condition.Reason == "Unschedulable" {
+				return "unschedulable"
+			}
+		}
+		return "pending"
+	}
+
+	if !podIsReady(pod) {
+		return "not_ready"
+	}
+
+	return ""
+}
+
+func podHasCrashLoop(pod *corev1.Pod) bool {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.State.Waiting != nil &&
+			status.State.Waiting.Reason == "CrashLoopBackOff" {
+			return true
+		}
+	}
+
+	for _, status := range pod.Status.InitContainerStatuses {
+		if status.State.Waiting != nil &&
+			status.State.Waiting.Reason == "CrashLoopBackOff" {
+			return true
+		}
+	}
+
+	return false
+}
+
+func podIsReady(pod *corev1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+func podUnhealthySince(pod *corev1.Pod) time.Time {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady &&
+			condition.Status != corev1.ConditionTrue &&
+			!condition.LastTransitionTime.IsZero() {
+			return condition.LastTransitionTime.Time
+		}
+	}
+
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.State.Waiting != nil &&
+			status.State.Waiting.Reason == "CrashLoopBackOff" &&
+			status.LastTerminationState.Terminated != nil &&
+			!status.LastTerminationState.Terminated.FinishedAt.IsZero() {
+			return status.LastTerminationState.Terminated.FinishedAt.Time
+		}
+	}
+
+	return pod.CreationTimestamp.Time
+}
+
+func nodeReadyInfo(node *corev1.Node) (bool, time.Time, string) {
+	for _, condition := range node.Status.Conditions {
+		if condition.Type != corev1.NodeReady {
+			continue
+		}
+
+		since := condition.LastTransitionTime.Time
+		if since.IsZero() {
+			since = node.CreationTimestamp.Time
+		}
+
+		return condition.Status == corev1.ConditionTrue, since, string(condition.Status)
+	}
+
+	return false, node.CreationTimestamp.Time, "missing"
+}
+
+func durationElapsed(now, since time.Time, duration time.Duration) bool {
+	if since.IsZero() || now.Before(since) {
+		return false
+	}
+	return now.Sub(since) >= duration
+}
+
+func (m *Monitor) canAttempt(key string, now time.Time) bool {
+	if last, exists := m.lastAction[key]; exists {
+		if now.Sub(last) < m.cfg.ActionCooldown {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Monitor) pruneActionTimes(now time.Time) {
+	maxAge := 24 * time.Hour
+	if configured := m.cfg.ActionCooldown * 2; configured > maxAge {
+		maxAge = configured
+	}
+
+	for key, timestamp := range m.lastAction {
+		if now.Sub(timestamp) > maxAge {
+			delete(m.lastAction, key)
+		}
+	}
+}
+
+func (m *Monitor) recordAction(
+	ctx context.Context,
+	record ActionRecord,
+	object corev1.ObjectReference,
+) {
+	m.metrics.RecordAction(record.Action, record.Result, record.Reason)
+
+	m.actionsMu.Lock()
+	m.actions = append(m.actions, record)
+	if len(m.actions) > actionHistoryLimit {
+		m.actions = append([]ActionRecord(nil), m.actions[len(m.actions)-actionHistoryLimit:]...)
+	}
+	m.actionsMu.Unlock()
+
+	m.logger.Info(
+		"self-healing action",
+		"action", record.Action,
+		"result", record.Result,
+		"reason", record.Reason,
+		"namespace", record.Namespace,
+		"target", record.Target,
+		"message", record.Message,
+	)
+
+	m.createEvent(ctx, record, object)
+}
+
+func (m *Monitor) createEvent(
+	ctx context.Context,
+	record ActionRecord,
+	object corev1.ObjectReference,
+) {
+	eventNamespace := record.Namespace
+	if eventNamespace == "" {
+		eventNamespace = m.cfg.ControllerNamespace
+	}
+	if eventNamespace == "" {
+		eventNamespace = "default"
+	}
+
+	eventType := corev1.EventTypeNormal
+	if record.Result == "error" {
+		eventType = corev1.EventTypeWarning
+	}
+
+	target := record.Target
+	if record.Namespace != "" {
+		target = record.Namespace + "/" + record.Target
+	}
+
+	message := record.Action + " on " + target + ": " + record.Message
+	if len(message) > 1000 {
+		message = message[:1000]
+	}
+
+	event := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:    eventNamespace,
+			GenerateName: "healthchecker-",
+		},
+		InvolvedObject: object,
+		Reason:         eventReason(record.Action),
+		Message:        message,
+		Type:           eventType,
+		Source: corev1.EventSource{
+			Component: "k8s-healthchecker",
+		},
+		FirstTimestamp: metav1.NewTime(record.Timestamp),
+		LastTimestamp:  metav1.NewTime(record.Timestamp),
+		Count:          1,
+	}
+
+	if _, err := m.client.CoreV1().Events(eventNamespace).Create(
+		ctx,
+		event,
+		metav1.CreateOptions{},
+	); err != nil {
+		m.logger.Warn(
+			"failed to write Kubernetes Event",
+			"namespace", eventNamespace,
+			"action", record.Action,
+			"error", err,
+		)
+	}
+}
+
+func eventReason(action string) string {
+	switch action {
+	case "pod_eviction":
+		return "HealthcheckerPodEviction"
+	case "pod_delete":
+		return "HealthcheckerPodCleanup"
+	case "node_cordon":
+		return "HealthcheckerNodeCordon"
+	case "node_uncordon":
+		return "HealthcheckerNodeUncordon"
+	default:
+		return "HealthcheckerAction"
+	}
+}
+
+func (m *Monitor) Status() (Snapshot, bool) {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+
+	if !m.snapshotReady {
+		return Snapshot{}, false
+	}
+
+	result := m.snapshot
+	result.Nodes = append([]NodeStatus(nil), m.snapshot.Nodes...)
+	result.Pods = append([]PodStatus(nil), m.snapshot.Pods...)
+	return result, true
+}
+
+func (m *Monitor) RecentActions(limit int) []ActionRecord {
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > actionHistoryLimit {
+		limit = actionHistoryLimit
+	}
+
+	m.actionsMu.RLock()
+	defer m.actionsMu.RUnlock()
+
+	count := len(m.actions)
+	if count > limit {
+		count = limit
+	}
+
+	result := make([]ActionRecord, 0, count)
+	for i := len(m.actions) - 1; i >= 0 && len(result) < count; i-- {
+		result = append(result, m.actions[i])
+	}
+	return result
+}
+```
+
+## `internal/app/http.go`
+
+```go
+package app
+
+import (
+	"embed"
+	"encoding/json"
+	"net/http"
+	"strconv"
+)
+
+//go:embed web/index.html
+var dashboardFiles embed.FS
+
+func NewHTTPHandler(monitor *Monitor, metricsHandler http.Handler) http.Handler {
+	mux := http.NewServeMux()
+
+	mux.Handle("/metrics", metricsHandler)
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if _, ready := monitor.Status(); !ready {
+			http.Error(w, "waiting for first successful health scan", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ready\n"))
+	})
+
+	mux.HandleFunc("/api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		snapshot, ready := monitor.Status()
+		if !ready {
+			http.Error(w, "waiting for first successful health scan", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, snapshot)
+	})
+
+	mux.HandleFunc("/api/v1/actions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		limit := 20
+		if value := r.URL.Query().Get("limit"); value != "" {
+			if parsed, err := strconv.Atoi(value); err == nil {
+				limit = parsed
+			}
+		}
+		writeJSON(w, map[string]any{
+			"actions": monitor.RecentActions(limit),
+		})
+	})
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+
+		content, err := dashboardFiles.ReadFile("web/index.html")
+		if err != nil {
+			http.Error(w, "dashboard file unavailable", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write(content)
+	})
+
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(value)
+}
+```
+
+## `internal/app/web/index.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kubernetes Health Checker</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0b1220;
+      color: #e5e7eb;
+    }
+    body { margin: 0; padding: 24px; }
+    h1, h2 { margin-top: 0; }
+    .muted { color: #9ca3af; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+    .card, .panel {
+      background: #111827; border: 1px solid #263244; border-radius: 10px;
+      padding: 16px; margin-bottom: 16px;
+    }
+    .value { font-size: 2rem; font-weight: 700; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); gap: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #263244; vertical-align: top; }
+    th { color: #9ca3af; }
+    .ok { color: #34d399; }
+    .bad { color: #fb7185; }
+    .warn { color: #fbbf24; }
+    .scroll { overflow: auto; max-height: 430px; }
+    .small { font-size: .8rem; }
+    code { color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <h1>Kubernetes Health Checker</h1>
+  <p class="muted">
+    Live status and recent actions. Prometheus/Grafana provide historical metrics.
+    Refreshes every 10 seconds.
+  </p>
+
+  <div class="cards">
+    <div class="card"><div class="muted">Ready nodes</div><div id="nodesReady" class="value">—</div></div>
+    <div class="card"><div class="muted">Unhealthy nodes</div><div id="nodesBad" class="value">—</div></div>
+    <div class="card"><div class="muted">Ready pods</div><div id="podsReady" class="value">—</div></div>
+    <div class="card"><div class="muted">Unhealthy pods</div><div id="podsBad" class="value">—</div></div>
+  </div>
+
+  <div id="updated" class="muted small"></div>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>Nodes</h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Name</th><th>Ready</th><th>Scheduling</th><th>Reason</th></tr></thead>
+          <tbody id="nodeRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Unready or unhealthy pods</h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Namespace / pod</th><th>Phase</th><th>Reason</th><th>Auto-heal</th></tr></thead>
+          <tbody id="podRows"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>Recent auto-healing actions</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Result</th><th>Details</th></tr></thead>
+        <tbody id="actionRows"></tbody>
+      </table>
+    </div>
+    <p class="muted small">
+      This page keeps the latest actions in process memory. Actions are also written
+      to Kubernetes Events and JSON container logs.
+    </p>
+  </section>
+
+  <div id="error" class="bad"></div>
+
+<script>
+  function esc(value) {
+    return String(value ?? "").replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[ch]);
+  }
+
+  function timeText(value) {
+    try { return new Date(value).toLocaleString(); }
+    catch (_) { return String(value); }
+  }
+
+  async function refresh() {
+    try {
+      const [statusResponse, actionsResponse] = await Promise.all([
+        fetch("/api/v1/status"),
+        fetch("/api/v1/actions?limit=25")
+      ]);
+      if (!statusResponse.ok) throw new Error("Status API returned " + statusResponse.status);
+      if (!actionsResponse.ok) throw new Error("Actions API returned " + actionsResponse.status);
+
+      const status = await statusResponse.json();
+      const actions = await actionsResponse.json();
+
+      document.getElementById("nodesReady").textContent =
+        `${status.nodeSummary.ready} / ${status.nodeSummary.total}`;
+      document.getElementById("nodesBad").textContent = status.nodeSummary.unhealthy;
+      document.getElementById("podsReady").textContent =
+        `${status.podSummary.ready} / ${status.podSummary.total}`;
+      document.getElementById("podsBad").textContent = status.podSummary.unhealthy;
+      document.getElementById("updated").textContent =
+        "Snapshot updated: " + timeText(status.generatedAt);
+
+      document.getElementById("nodeRows").innerHTML = status.nodes.map(node => `
+        <tr>
+          <td>${esc(node.name)}</td>
+          <td class="${node.ready ? "ok" : "bad"}">${node.ready ? "Ready" : "Not Ready"}</td>
+          <td>${node.unschedulable ? "Cordoned" : "Schedulable"}</td>
+          <td>${esc(node.reason || "")}${node.autoCordonEnabled ? " (auto-cordon opted in)" : ""}</td>
+        </tr>
+      `).join("");
+
+      const visiblePods = status.pods
+        .filter(pod => !pod.ready || pod.unhealthy)
+        .slice(0, 100);
+      document.getElementById("podRows").innerHTML = visiblePods.map(pod => `
+        <tr>
+          <td><code>${esc(pod.namespace)}/${esc(pod.name)}</code></td>
+          <td>${esc(pod.phase)}</td>
+          <td class="${pod.unhealthy ? "bad" : "warn"}">${esc(pod.reason || "not ready")}</td>
+          <td>${pod.autoHealEnabled ? '<span class="ok">enabled</span>' : "not enabled"}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="4" class="ok">No unready pods</td></tr>';
+
+      document.getElementById("actionRows").innerHTML = actions.actions.map(action => `
+        <tr>
+          <td>${esc(timeText(action.timestamp))}</td>
+          <td>${esc(action.action)}<br><span class="muted">${esc(action.reason)}</span></td>
+          <td>${esc((action.namespace ? action.namespace + "/" : "") + action.target)}</td>
+          <td class="${action.result === "success" ? "ok" : "bad"}">${esc(action.result)}</td>
+          <td>${esc(action.message)}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="5" class="muted">No actions recorded</td></tr>';
+
+      document.getElementById("error").textContent = "";
+    } catch (error) {
+      document.getElementById("error").textContent = error.message;
+    }
+  }
+
+  refresh();
+  setInterval(refresh, 10000);
+</script>
+</body>
+</html>
+```
+
+## `internal/app/health_test.go`
+
+```go
+package app
+
+import (
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func TestCrashLoopCandidateWaitsForGracePeriod(t *testing.T) {
+	now := time.Now().UTC()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "test-pod",
+			Namespace:         "demo",
+			CreationTimestamp: metav1.NewTime(now.Add(-10 * time.Minute)),
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:               corev1.PodReady,
+				Status:             corev1.ConditionFalse,
+				LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Minute)),
+			}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "app",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason: "CrashLoopBackOff",
+					},
+				},
+			}},
+		},
+	}
+
+	if _, candidate := podActionCandidate(pod, now, 5*time.Minute); candidate {
+		t.Fatal("pod should not be a candidate before the grace period")
+	}
+
+	pod.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-6 * time.Minute))
+	if reason, candidate := podActionCandidate(pod, now, 5*time.Minute); !candidate {
+		t.Fatal("pod should be a candidate after the grace period")
+	} else if reason != "crash_loop_backoff" {
+		t.Fatalf("unexpected reason %q", reason)
+	}
+}
+
+func TestPodHealingRequiresOptInAndController(t *testing.T) {
+	controller := true
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pod",
+			Namespace: "demo",
+			Annotations: map[string]string{
+				PodHealAnnotation: "true",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "test-rs",
+				Controller: &controller,
+			}},
+		},
+	}
+
+	cfg := Config{
+		AutoHeal:              true,
+		AllowedHealNamespaces: map[string]struct{}{"demo": {}},
+		ExcludedNamespaces:    map[string]struct{}{},
+	}
+	monitor := &Monitor{cfg: cfg}
+
+	if !monitor.podEligible(pod) {
+		t.Fatal("opted-in ReplicaSet pod should be eligible")
+	}
+
+	delete(pod.Annotations, PodHealAnnotation)
+	if monitor.podEligible(pod) {
+		t.Fatal("pod without the opt-in annotation must not be eligible")
+	}
+}
+```
+
+---
+
+# 4. Container image
+
+## `Dockerfile`
+
+```dockerfile
+FROM golang:1.22-alpine AS build
+
+WORKDIR /src
+
+COPY go.mod ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/healthchecker \
+    ./cmd/healthchecker
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY --from=build /out/healthchecker /healthchecker
+
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/healthchecker"]
+```
+
+---
+
+# 5. Kubernetes deployment and RBAC
+
+## `deploy/healthchecker.yaml`
+
+Replace the image with your registry and tag before applying it.
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k8s-healthchecker
+  namespace: monitoring
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k8s-healthchecker
+rules:
+  # Informers need to read nodes and pods across the cluster.
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list", "watch"]
+
+  # Active pod recovery uses the Eviction API. Failed terminal pods may be deleted.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+
+  - apiGroups: ["policy"]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+
+  # Optional node cordon/uncordon uses a merge patch.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["patch"]
+
+  # Audit events are written in the pod namespace, or the checker namespace for nodes.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8s-healthchecker
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-healthchecker
+subjects:
+  - kind: ServiceAccount
+    name: k8s-healthchecker
+    namespace: monitoring
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: k8s-healthchecker-config
+  namespace: monitoring
+data:
+  HTTP_ADDR: ":8080"
+  POLL_INTERVAL: "30s"
+  POD_UNHEALTHY_GRACE: "5m"
+  NODE_NOT_READY_GRACE: "5m"
+  ACTION_COOLDOWN: "10m"
+  AUTO_UNCORDON_AFTER: "5m"
+  MAX_ACTIONS_PER_CYCLE: "5"
+
+  # The checker can only heal pods in this namespace until you change it.
+  HEAL_NAMESPACES: "demo"
+
+  # Healing is enabled globally, but the pod template must also have the
+  # healthchecker.example.com/auto-heal: "true" annotation.
+  AUTO_HEAL: "true"
+
+  # Node cordoning is deliberately disabled by default.
+  AUTO_CORDON_NODES: "false"
+  AUTO_UNCORDON_NODES: "false"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8s-healthchecker
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: k8s-healthchecker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: k8s-healthchecker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: k8s-healthchecker
+    spec:
+      serviceAccountName: k8s-healthchecker
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: healthchecker
+          image: ghcr.io/YOUR_ORG/k8s-healthchecker:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: k8s-healthchecker-config
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: k8s-healthchecker
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: k8s-healthchecker
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: k8s-healthchecker
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+```
+
+### RBAC and safety
+
+This ClusterRole can list pods and create evictions across the cluster. Kubernetes RBAC cannot express “may evict only pods with this annotation,” so the annotation and namespace checks are enforced in the application. For stricter production isolation, run separate checker instances with namespace-scoped Roles and RoleBindings.
+
+---
+
+# 6. Prometheus, Grafana, and Alertmanager
+
+## `monitoring/values.yaml`
+
+This file configures the `kube-prometheus-stack` Helm chart. It enables persistent Prometheus and Grafana storage, dashboard sidecar discovery, and a Slack Alertmanager receiver.
+
+```yaml
+grafana:
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+
+  persistence:
+    enabled: true
+    size: 5Gi
+
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+
+prometheus:
+  prometheusSpec:
+    retention: 15d
+    scrapeInterval: 30s
+
+    # Allow the custom ServiceMonitor and PrometheusRule in this repository.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    serviceMonitorSelector: {}
+    serviceMonitorNamespaceSelector: {}
+
+    ruleSelectorNilUsesHelmValues: false
+    ruleSelector: {}
+    ruleNamespaceSelector: {}
+
+    # Requires a cluster StorageClass. If your cluster has none, remove this
+    # block for a non-persistent test installation.
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 10Gi
+
+alertmanager:
+  enabled: true
+
+  alertmanagerSpec:
+    secrets:
+      - slack-webhook
+
+  config:
+    global:
+      resolve_timeout: 5m
+
+    route:
+      receiver: slack
+      group_by:
+        - alertname
+        - namespace
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+
+    receivers:
+      - name: slack
+        slack_configs:
+          - api_url_file: /etc/alertmanager/secrets/slack-webhook/slack_api_url
+            channel: "#k8s-alerts"
+            send_resolved: true
+            title: '{{ .CommonLabels.alertname }} ({{ .CommonLabels.severity }})'
+            text: >-
+              {{ range .Alerts }}
+              {{ .Annotations.summary }}
+              {{ .Annotations.description }}
+              {{ end }}
+```
+
+If your cluster does not have a default StorageClass, either configure a suitable StorageClass or remove the `storageSpec` and Grafana persistence blocks for a temporary test. Without persistent storage, Prometheus history is lost if its pod is recreated.
+
+## `monitoring/healthchecker-servicemonitor.yaml`
+
+Apply this after installing `kube-prometheus-stack`, because the chart installs the `ServiceMonitor` CRD.
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: k8s-healthchecker
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames:
+      - monitoring
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: k8s-healthchecker
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+```
+
+## `monitoring/alerts.yaml`
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: k8s-healthchecker-alerts
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: k8s-healthchecker
+      rules:
+        - alert: HealthcheckerDown
+          expr: up{job=~".*healthchecker.*"} == 0
+          for: 3m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Kubernetes health checker is unavailable"
+            description: "Prometheus cannot scrape the health checker."
+
+        - alert: HealthcheckerUnhealthyPods
+          expr: sum(k8s_healthchecker_pod_unhealthy) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "One or more pods are unhealthy"
+            description: "The health checker has found pods unhealthy beyond the configured grace period."
+
+        - alert: HealthcheckerActionFailed
+          expr: increase(k8s_healthchecker_actions_total{result="error"}[10m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "A self-healing action failed"
+            description: "Check the health checker logs, pod events, and applicable PodDisruptionBudgets."
+
+        - alert: KubernetesNodeNotReady
+          expr: max by (node) (kube_node_status_condition{condition="Ready",status!="true"} == 1) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Kubernetes node is not Ready"
+            description: "A node has remained not Ready for at least five minutes."
+
+        - alert: KubernetesPodCrashLooping
+          expr: kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Pod container is crash looping"
+            description: "Inspect the container logs and workload configuration; eviction does not fix application defects."
+
+        - alert: KubernetesNodeHighCPU
+          expr: 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 85
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Node CPU utilization is high"
+            description: "Node CPU utilization has exceeded 85% for ten minutes."
+
+        - alert: KubernetesNodeHighMemory
+          expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Node memory utilization is high"
+            description: "Node memory utilization has exceeded 90% for ten minutes."
+```
+
+The node CPU and memory rules use node-exporter metrics installed by the Prometheus stack. If a metric is unavailable in your chart version or environment, remove or adjust the corresponding rule.
+
+## `monitoring/dashboard.json`
+
+This dashboard is automatically imported into Grafana by the dashboard sidecar after you create the dashboard ConfigMap in the installation steps.
+
+```json
+{
+  "id": null,
+  "uid": "k8s-healthchecker",
+  "title": "Kubernetes Health Checker",
+  "tags": ["kubernetes", "healthchecker"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Ready nodes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(k8s_healthchecker_node_ready)",
+          "legendFormat": "Ready nodes",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Unhealthy pods",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum(k8s_healthchecker_pod_unhealthy)",
+          "legendFormat": "Unhealthy pods",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Node CPU utilization",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\"}[5m])))",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Node memory utilization",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Pod CPU usage",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!=\"\",container!=\"POD\"}[5m]))",
+          "legendFormat": "{{namespace}}/{{pod}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 14
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "cores"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Pod memory working set",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (namespace, pod) (container_memory_working_set_bytes{container!=\"\",container!=\"POD\"})",
+          "legendFormat": "{{namespace}}/{{pod}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 14
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Self-healing actions per hour",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "targets": [
+        {
+          "expr": "sum by (action, result) (increase(k8s_healthchecker_actions_total[1h]))",
+          "legendFormat": "{{action}} / {{result}}",
+          "refId": "A"
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    }
+  ]
+}
+```
+
+---
+
+# 7. Example workloads
+
+## `examples/demo-web.yaml`
+
+This example creates an annotated web deployment and HPA. The HPA requires Metrics Server.
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+      annotations:
+        healthchecker.example.com/auto-heal: "true"
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - name: http
+              containerPort: 80
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: demo
+spec:
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web
+  namespace: demo
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60
+```
+
+## `examples/demo-crashloop.yaml`
+
+Use this only for a staging/demo test. The container intentionally exits and enters `CrashLoopBackOff`.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crashloop-demo
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: crashloop-demo
+  template:
+    metadata:
+      labels:
+        app: crashloop-demo
+      annotations:
+        healthchecker.example.com/auto-heal: "true"
+    spec:
+      containers:
+        - name: failing-container
+          image: busybox:1.36
+          command: ["/bin/sh", "-c"]
+          args:
+            - "echo 'Intentional crash for health-checker test'; sleep 15; exit 1"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+```
+
+The health checker may evict this pod after the configured grace period. The replacement will also fail because the application is intentionally broken. This demonstrates recovery and auditing; it does not repair application defects.
+
+---
+
+# 8. Build and install
+
+## Step 1: Check tools and cluster access
+
+You need:
+
+- A Kubernetes cluster and a working `kubectl` context
+- Go 1.22+
+- Docker or another OCI image builder
+- Helm 3
+- A registry reachable by the cluster, unless using a local cluster such as kind
+
+Verify cluster access:
+
+```bash
+kubectl get nodes
+kubectl version
+```
+
+## Step 2: Download Go dependencies and test
+
+From the repository root:
+
+```bash
+go mod tidy
+go test ./...
+go vet ./...
+```
+
+`go mod tidy` generates `go.sum`.
+
+## Step 3: Build and publish the image
+
+For a registry:
+
+```bash
+docker build -t ghcr.io/YOUR_ORG/k8s-healthchecker:0.1.0 .
+docker push ghcr.io/YOUR_ORG/k8s-healthchecker:0.1.0
+```
+
+Update the `image:` field in `deploy/healthchecker.yaml` to match.
+
+For a kind cluster, you can build and load a local image:
+
+```bash
+docker build -t k8s-healthchecker:dev .
+kind load docker-image k8s-healthchecker:dev
+```
+
+Then set the manifest image to `k8s-healthchecker:dev` and set `imagePullPolicy: IfNotPresent`.
+
+## Step 4: Create monitoring secrets
+
+Create the namespace:
+
+```bash
+kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+```
+
+Create a Grafana admin password. The Helm values expect a Secret called `grafana-admin`:
+
+```bash
+GRAFANA_PASSWORD="$(openssl rand -base64 24)"
+printf '%s' "$GRAFANA_PASSWORD" > /tmp/grafana-admin-password
+
+kubectl -n monitoring create secret generic grafana-admin \
+  --from-literal=admin-user=admin \
+  --from-file=admin-password=/tmp/grafana-admin-password \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+rm -f /tmp/grafana-admin-password
+echo "Save this Grafana password securely: $GRAFANA_PASSWORD"
+```
+Save this Grafana password securely: h0orTFbDq1fZ5RwQm6u90kPYPbV3WGLU
+
+If you want Slack alerts, create an incoming webhook in Slack and create the Secret expected by Alertmanager:
+
+```bash
+read -s SLACK_WEBHOOK_URL
+printf '%s' "$SLACK_WEBHOOK_URL" > /tmp/slack_api_url
+
+kubectl -n monitoring create secret generic slack-webhook \
+  --from-file=slack_api_url=/tmp/slack_api_url \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+rm -f /tmp/slack_api_url
+```
+
+Do not commit either Secret or webhook URL to Git. If you are not configuring Slack, edit `monitoring/values.yaml` to remove the Slack receiver and its secret reference before installing the chart.
+
+## Step 5: Install Prometheus, Grafana, and Alertmanager
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+
+helm upgrade --install kube-prometheus-stack \
+  prometheus-community/kube-prometheus-stack \
+  --namespace monitoring \
+  --values monitoring/values.yaml \
+  --wait
+```
+
+The chart provides Prometheus, Grafana, Alertmanager, kube-state-metrics, and node-exporter.
+
+## Step 6: Deploy the health checker
+
+```bash
+kubectl apply -f deploy/healthchecker.yaml
+kubectl -n monitoring rollout status deployment/k8s-healthchecker
+kubectl -n monitoring get pods
+```
+
+Check logs:
+
+```bash
+kubectl -n monitoring logs deployment/k8s-healthchecker
+```
+
+## Step 7: Configure Prometheus scraping and alerts
+
+The chart installed the required custom resource definitions, so apply the custom resources now:
+
+```bash
+kubectl apply -f monitoring/healthchecker-servicemonitor.yaml
+kubectl apply -f monitoring/alerts.yaml
+```
+
+Confirm they exist:
+
+```bash
+kubectl -n monitoring get servicemonitor
+kubectl -n monitoring get prometheusrule
+```
+
+## Step 8: Import the Grafana dashboard
+
+Create the dashboard ConfigMap and label it for Grafana’s dashboard sidecar:
+
+```bash
+kubectl -n monitoring create configmap k8s-healthchecker-dashboard \
+  --from-file=k8s-healthchecker.json=monitoring/dashboard.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl -n monitoring label configmap k8s-healthchecker-dashboard \
+  grafana_dashboard=1 --overwrite
+```
+
+## Step 9: Open the web pages
+
+Open the health checker dashboard:
+
+```bash
+kubectl -n monitoring port-forward service/k8s-healthchecker 8080:8080
+```
+
+Then visit:
+
+```text
+http://localhost:8080
+```
+
+Useful endpoints:
+
+```text
+http://localhost:8080/healthz
+http://localhost:8080/readyz
+http://localhost:8080/api/v1/status
+http://localhost:8080/api/v1/actions
+http://localhost:8080/metrics
+```
+
+Open Grafana in another terminal:
+
+```bash
+kubectl -n monitoring port-forward service/kube-prometheus-stack-grafana 3000:80
+```
+
+Then visit `http://localhost:3000` and sign in with the `grafana-admin` Secret credentials. The dashboard should appear after the sidecar discovers the ConfigMap.
+
+The app Service is `ClusterIP`; do not expose it publicly without authentication and network controls.
+
+---
+
+# 9. Configure Metrics Server and test HPA
+
+Prometheus does not replace Metrics Server for standard HPA resource metrics. Check whether Metrics Server is already available:
+
+```bash
+kubectl top nodes
+kubectl top pods -A
+```
+
+If it is not installed, install it using the Metrics Server Helm chart:
+
+```bash
+helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+helm repo update
+
+helm upgrade --install metrics-server metrics-server/metrics-server \
+  --namespace kube-system \
+  --wait
+```
+
+Some local test clusters require a kubelet TLS workaround. Use it only for an isolated local test cluster, not as a general production setting.
+
+Apply the web example:
+
+```bash
+kubectl apply -f examples/demo-web.yaml
+kubectl -n demo get deployment,pods,service,hpa
+```
+
+Check that the HPA receives metrics:
+
+```bash
+kubectl -n demo get hpa web --watch
+```
+
+The deployment has CPU requests because HPA utilization is calculated against resource requests.
+
+---
+
+# 10. Test automatic pod recovery
+
+The checker is configured to heal only pods in namespace `demo`. It also requires the pod-template annotation:
+
+```yaml
+healthchecker.example.com/auto-heal: "true"
+```
+
+Apply the crash-loop test:
+
+```bash
+kubectl apply -f examples/demo-crashloop.yaml
+kubectl -n demo get pods --watch
+```
+
+After the pod has been unhealthy for the configured grace period, check the checker’s action history:
+
+```bash
+curl -s http://localhost:8080/api/v1/actions?limit=20
+```
+
+Check Kubernetes Events:
+
+```bash
+kubectl -n demo get events --sort-by=.lastTimestamp
+kubectl -n monitoring get events --sort-by=.lastTimestamp
+```
+
+Check action metrics:
+
+```bash
+curl -s http://localhost:8080/metrics | grep k8s_healthchecker_actions_total
+```
+
+The checker uses a cooldown keyed to the owning workload. This helps avoid continuously evicting replacement pods from a workload that is still failing.
+
+---
+
+# 11. Enable pod healing in another namespace
+
+Update the allowlist in the ConfigMap, for example:
+
+```yaml
+HEAL_NAMESPACES: "demo,staging"
+```
+
+If `HEAL_NAMESPACES` is empty, the checker may consider any namespace except excluded namespaces, but pods still need the opt-in annotation and an eligible controller.
+
+After editing the ConfigMap, restart the deployment because environment variables are read at process start:
+
+```bash
+kubectl -n monitoring edit configmap k8s-healthchecker-config
+kubectl -n monitoring rollout restart deployment/k8s-healthchecker
+kubectl -n monitoring rollout status deployment/k8s-healthchecker
+```
+
+For a workload, put the annotation on the **pod template**, not just the Deployment metadata:
+
+```bash
+kubectl -n staging patch deployment YOUR_DEPLOYMENT \
+  --type=merge \
+  -p '{"spec":{"template":{"metadata":{"annotations":{"healthchecker.example.com/auto-heal":"true"}}}}}'
+```
+
+Only ReplicaSet-, StatefulSet-, or ReplicationController-owned pods are eligible. Standalone and static/mirror pods are deliberately skipped.
+
+---
+
+# 12. Optional node cordoning
+
+Node cordoning is disabled by default. To enable it, both conditions must be met:
+
+1. Set `AUTO_CORDON_NODES: "true"` in the checker ConfigMap.
+2. Annotate the specific node:
+
+```bash
+kubectl annotate node NODE_NAME healthchecker.example.com/auto-cordon=true
+```
+
+Then restart the checker:
+
+```bash
+kubectl -n monitoring rollout restart deployment/k8s-healthchecker
+```
+
+The checker cordons a marked node only after it has remained NotReady for the configured duration. It does **not** drain the node or replace its VM.
+
+Automatic uncordoning is separately controlled by `AUTO_UNCORDON_NODES`. It defaults to `false` because uncordoning a node can be inappropriate if an operator or cloud controller intentionally left it unschedulable.
+
+Test node actions only in a disposable staging cluster.
+
+---
+
+# 13. Node scaling and recovery
+
+A Kubernetes API cannot create a cloud VM in a provider-independent way. Node capacity is controlled by your cloud provider or infrastructure controller.
+
+Use the following division of responsibility:
+
+- **HPA**: scales workload pods based on CPU/memory metrics.
+- **Cluster Autoscaler or Karpenter**: adds/removes nodes when scheduling capacity changes.
+- **Cloud-provider node auto-repair**: replaces unhealthy VMs/nodes.
+- **Health checker**: detects NotReady nodes, alerts, and optionally cordons explicitly opted-in nodes.
+
+Enable the relevant provider feature for your environment. For example:
+
+- **GKE**: configure node-pool autoscaling and node auto-repair.
+- **EKS**: configure Cluster Autoscaler or Karpenter with the required IAM permissions and node-group configuration.
+- **AKS**: configure cluster autoscaler on the relevant node pool.
+- **Other providers**: use the provider’s supported autoscaler or node lifecycle controller.
+
+The autoscaler generally scales nodes in response to unschedulable pods, not simply because a node’s CPU metric is high. HPA and resource requests influence pod scheduling; the node autoscaler then responds to capacity pressure. Configure disruption budgets and scale-down limits to avoid unnecessary churn.
+
+---
+
+# 14. Operational notes
+
+### What happens when a pod is unhealthy?
+
+1. An informer cache supplies pod and node state to the checker.
+2. The checker records pod readiness and node health metrics.
+3. A pod must remain unhealthy for `POD_UNHEALTHY_GRACE`.
+4. The checker verifies global auto-healing is enabled, the namespace is allowed, the pod has the opt-in annotation, and a supported workload controller owns it.
+5. It sends an Eviction request. A PodDisruptionBudget can reject the request.
+6. On acceptance, the workload controller creates a replacement pod.
+7. The checker records a JSON log, a Kubernetes Event, an action counter, and a recent-action record for the web page.
+
+Evicting a pod cannot fix defects such as a bad image, incorrect configuration, or a deterministic application crash. It can temporarily restore service in cases where replacing a pod helps, but alerts and logs should still be used to find the root cause.
+
+### History and audit records
+
+- Prometheus stores metric history for the configured retention period.
+- The app web page shows the latest 100 actions in process memory; that list resets if the checker restarts.
+- The checker also writes Kubernetes Events and JSON container logs. Kubernetes Events are normally retained for a limited period.
+- For long-term detailed log retention, collect container logs into a logging backend such as Loki or Elasticsearch.
+
+### Security
+
+- The checker’s API and dashboard have no user authentication. Keep the Service internal, use port-forwarding, or put authenticated access controls in front of it.
+- The checker has cluster-wide pod/node read access because it monitors the cluster.
+- It has pod eviction/delete permissions, but only performs those actions when configured and when the pod is opted in.
+- Node patch permissions are present for optional node cordoning; keep `AUTO_CORDON_NODES` disabled until tested.
+
+---
+
+# 15. Troubleshooting
+
+### Checker pod is not ready
+
+```bash
+kubectl -n monitoring describe pod -l app.kubernetes.io/name=k8s-healthchecker
+kubectl -n monitoring logs deployment/k8s-healthchecker
+```
+
+The readiness endpoint remains unavailable until the first successful informer-cache scan.
+
+### Prometheus does not show checker metrics
+
+Check the ServiceMonitor, Service labels, and Prometheus target page:
+
+```bash
+kubectl -n monitoring get servicemonitor k8s-healthchecker -o yaml
+kubectl -n monitoring get service k8s-healthchecker --show-labels
+```
+
+Also check that the Prometheus selector in the installed chart accepts the ServiceMonitor.
+
+### Eviction was rejected
+
+Check the recorded action message, pod events, and PodDisruptionBudgets:
+
+```bash
+kubectl get pdb -A
+kubectl -n YOUR_NAMESPACE describe pod YOUR_POD
+```
+
+A rejected eviction is recorded as an action error. The checker does not bypass a PDB.
+
+### No HPA metrics
+
+```bash
+kubectl top nodes
+kubectl -n demo describe hpa web
+```
+
+Ensure Metrics Server is healthy and the workload declares CPU/memory requests.
+
+### Slack alerts do not arrive
+
+Check the Secret name, key, webhook value, Alertmanager configuration, and Alertmanager logs:
+
+```bash
+kubectl -n monitoring get secret slack-webhook
+kubectl -n monitoring get pods | grep alertmanager
+kubectl -n monitoring logs STATEFULSET_OR_POD_NAME
+```
+
+---
+
+# 16. Suggested sprint mapping
+
+| Sprint | Implementation in this reference |
+|---|---|
+| 1. Setup and access | Go module, in-cluster configuration, informers, ServiceAccount, RBAC |
+| 2. Health monitoring | Node/pod status, Prometheus metrics, ServiceMonitor, Prometheus alert rules |
+| 3. Pod recovery | Opt-in pod eviction/deletion, cooldown, Kubernetes Events, action logs |
+| 4. Scaling and balancing | HPA example, Metrics Server requirement, integration with provider autoscaler; optional node cordon |
+| 5. Notifications | Alertmanager Slack receiver and severity-labeled Prometheus alerts |
+| 6. Dashboard and documentation | Embedded live dashboard, Grafana dashboard, setup and troubleshooting instructions |
+
+## Demo sequence for presentation or viva
+
+1. Show the architecture and explain why the app does not create cloud VMs directly.
+2. Show node/pod health in the embedded dashboard and Grafana.
+3. Apply `demo-crashloop.yaml` and watch the pod transition into `CrashLoopBackOff`.
+4. Show the action record, Kubernetes Event, and Prometheus action counter.
+5. Explain that PDBs are respected and that application defects still require diagnosis.
+6. Show the HPA and explain how the provider autoscaler supplies node capacity.
+7. Discuss safeguards: namespace allowlist, pod opt-in, cooldown, action budget, system-namespace exclusions, and single-replica operation.
+
+## Evaluation focus
+
+- **Documentation (15%)**: include installation, configuration, failure modes, security limitations, and a short operator guide.
+- **Implementation (75%)**: demonstrate monitoring, safe pod recovery, metrics, alerts, dashboard, tests, and autoscaler integration.
+- **Cost optimization (10%)**: discuss Prometheus retention/PVC sizing, workload requests, HPA min/max replicas, provider autoscaler scale-down, and avoiding unnecessary pod or node churn.

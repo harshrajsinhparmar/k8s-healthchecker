@@ -1,0 +1,81 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: k8s-healthchecker-alerts
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: k8s-healthchecker
+      rules:
+        - alert: HealthcheckerDown
+          expr: up{job=~".*healthchecker.*"} == 0
+          for: 3m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Kubernetes health checker is unavailable"
+            description: "Prometheus cannot scrape the health checker."
+
+        - alert: HealthcheckerUnhealthyPods
+          expr: sum(k8s_healthchecker_pod_unhealthy) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "One or more pods are unhealthy"
+            description: "The health checker has found pods unhealthy beyond the configured grace period."
+
+        - alert: HealthcheckerActionFailed
+          expr: increase(k8s_healthchecker_actions_total{result="error"}[10m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "A self-healing action failed"
+            description: "Check the health checker logs, pod events, and applicable PodDisruptionBudgets."
+
+        - alert: HealthcheckerAutoHealingAction
+          expr: increase(k8s_healthchecker_actions_total{result="success"}[10m]) > 0
+          labels:
+            severity: info
+          annotations:
+            summary: "Kubernetes auto-healing action executed"
+            description: "The health checker performed one or more successful recovery actions in the last 10 minutes."
+
+        - alert: KubernetesNodeNotReady
+          expr: max by (node) (kube_node_status_condition{condition="Ready",status!="true"} == 1) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Kubernetes node is not Ready"
+            description: "A node has remained not Ready for at least five minutes."
+
+        - alert: KubernetesPodCrashLooping
+          expr: kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Pod container is crash looping"
+            description: "Inspect the container logs and workload configuration; eviction does not fix application defects."
+
+        - alert: KubernetesNodeHighCPU
+          expr: 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 85
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Node CPU utilization is high"
+            description: "Node CPU utilization has exceeded 85% for ten minutes."
+
+        - alert: KubernetesNodeHighMemory
+          expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Node memory utilization is high"
+            description: "Node memory utilization has exceeded 90% for ten minutes."

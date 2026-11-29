@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kubernetes Health Checker</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0b1220;
+      color: #e5e7eb;
+    }
+    body { margin: 0; padding: 24px; }
+    h1, h2 { margin-top: 0; }
+    .muted { color: #9ca3af; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+    .card, .panel {
+      background: #111827; border: 1px solid #263244; border-radius: 10px;
+      padding: 16px; margin-bottom: 16px;
+    }
+    .value { font-size: 2rem; font-weight: 700; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); gap: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #263244; vertical-align: top; }
+    th { color: #9ca3af; }
+    .ok { color: #34d399; }
+    .bad { color: #fb7185; }
+    .warn { color: #fbbf24; }
+    .scroll { overflow: auto; max-height: 430px; }
+    .small { font-size: .8rem; }
+    code { color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <h1>Kubernetes Health Checker</h1>
+  <p class="muted">
+    Live status and recent actions. Prometheus/Grafana provide historical metrics.
+    Refreshes every 10 seconds.
+  </p>
+
+  <div class="cards">
+    <div class="card"><div class="muted">Ready nodes</div><div id="nodesReady" class="value">—</div></div>
+    <div class="card"><div class="muted">Unhealthy nodes</div><div id="nodesBad" class="value">—</div></div>
+    <div class="card"><div class="muted">Ready pods</div><div id="podsReady" class="value">—</div></div>
+    <div class="card"><div class="muted">Unhealthy pods</div><div id="podsBad" class="value">—</div></div>
+  </div>
+
+  <div id="updated" class="muted small"></div>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>Nodes</h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Name</th><th>Ready</th><th>Scheduling</th><th>Reason</th></tr></thead>
+          <tbody id="nodeRows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Unready or unhealthy pods</h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Namespace / pod</th><th>Phase</th><th>Reason</th><th>Auto-heal</th></tr></thead>
+          <tbody id="podRows"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>Recent auto-healing actions</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Result</th><th>Details</th></tr></thead>
+        <tbody id="actionRows"></tbody>
+      </table>
+    </div>
+    <p class="muted small">
+      This page keeps the latest actions in process memory. Actions are also written
+      to Kubernetes Events and JSON container logs.
+    </p>
+  </section>
+
+  <div id="error" class="bad"></div>
+
+<script>
+  function esc(value) {
+    return String(value ?? "").replace(/[&<>"']/g, ch => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[ch]);
+  }
+
+  function timeText(value) {
+    try { return new Date(value).toLocaleString(); }
+    catch (_) { return String(value); }
+  }
+
+  async function refresh() {
+    try {
+      const [statusResponse, actionsResponse] = await Promise.all([
+        fetch("/api/v1/status"),
+        fetch("/api/v1/actions?limit=25")
+      ]);
+      if (!statusResponse.ok) throw new Error("Status API returned " + statusResponse.status);
+      if (!actionsResponse.ok) throw new Error("Actions API returned " + actionsResponse.status);
+
+      const status = await statusResponse.json();
+      const actions = await actionsResponse.json();
+
+      document.getElementById("nodesReady").textContent =
+        `${status.nodeSummary.ready} / ${status.nodeSummary.total}`;
+      document.getElementById("nodesBad").textContent = status.nodeSummary.unhealthy;
+      document.getElementById("podsReady").textContent =
+        `${status.podSummary.ready} / ${status.podSummary.total}`;
+      document.getElementById("podsBad").textContent = status.podSummary.unhealthy;
+      document.getElementById("updated").textContent =
+        "Snapshot updated: " + timeText(status.generatedAt);
+
+      document.getElementById("nodeRows").innerHTML = status.nodes.map(node => `
+        <tr>
+          <td>${esc(node.name)}</td>
+          <td class="${node.ready ? "ok" : "bad"}">${node.ready ? "Ready" : "Not Ready"}</td>
+          <td>${node.unschedulable ? "Cordoned" : "Schedulable"}</td>
+          <td>${esc(node.reason || "")}${node.autoCordonEnabled ? " (auto-cordon opted in)" : ""}</td>
+        </tr>
+      `).join("");
+
+      const visiblePods = status.pods
+        .filter(pod => pod.phase !== "Succeeded")
+        .filter(pod => !pod.ready || pod.unhealthy)
+        .slice(0, 100);
+      document.getElementById("podRows").innerHTML = visiblePods.map(pod => `
+        <tr>
+          <td><code>${esc(pod.namespace)}/${esc(pod.name)}</code></td>
+          <td>${esc(pod.phase)}</td>
+          <td class="${pod.unhealthy ? "bad" : "warn"}">${esc(pod.reason || "not ready")}</td>
+          <td>${pod.autoHealEnabled ? '<span class="ok">enabled</span>' : "not enabled"}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="4" class="ok">No unready pods</td></tr>';
+
+      document.getElementById("actionRows").innerHTML = actions.actions.map(action => `
+        <tr>
+          <td>${esc(timeText(action.timestamp))}</td>
+          <td>${esc(action.action)}<br><span class="muted">${esc(action.reason)}</span></td>
+          <td>${esc((action.namespace ? action.namespace + "/" : "") + action.target)}</td>
+          <td class="${action.result === "success" ? "ok" : "bad"}">${esc(action.result)}</td>
+          <td>${esc(action.message)}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="5" class="muted">No actions recorded</td></tr>';
+
+      document.getElementById("error").textContent = "";
+    } catch (error) {
+      document.getElementById("error").textContent = error.message;
+    }
+  }
+
+  refresh();
+  setInterval(refresh, 10000);
+</script>
+</body>
+</html>

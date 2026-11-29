@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: load-generator
+  namespace: demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: load-generator
+  template:
+    metadata:
+      labels:
+        app: load-generator
+    spec:
+      containers:
+        - name: fortio
+          image: fortio/fortio:1.61.0
+          command: ["fortio"]
+          args:
+            - load
+            - -c
+            - "40"
+            - -qps
+            - "0"
+            - -t
+            - "30m"
+            - http://web.demo.svc.cluster.local/
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
