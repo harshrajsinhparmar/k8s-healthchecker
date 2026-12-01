@@ -2587,7 +2587,7 @@ kubectl -n monitoring create secret generic grafana-admin \
 rm -f /tmp/grafana-admin-password
 echo "Save this Grafana password securely: $GRAFANA_PASSWORD"
 ```
-Save this Grafana password securely: h0orTFbDq1fZ5RwQm6u90kPYPbV3WGLU
+Save this Grafana password securely: 
 
 If you want Slack alerts, create an incoming webhook in Slack and create the Secret expected by Alertmanager:
 
